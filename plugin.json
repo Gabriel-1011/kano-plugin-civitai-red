@@ -2,20 +2,26 @@
   "manifestVersion": 1,
   "id": "civitai",
   "name": "Civitai Red 模型市场",
-  "version": "1.0.7",
-  "description": "浏览 Civitai Red 全量模型、版本和文件（支持 MOSS Image / Anima / Krea 2 及 NSFW 内容）",
+  "version": "1.2.0",
+  "description": "浏览 Civitai Red 全量模型、版本和文件（支持 MOSS Image / Anima / Krea 2 及 NSFW），支持模型链接直达、内置站内浏览器与作者主页。",
   "runtime": {
-    "entry": "dist/entry.js"
+    "entry": "dist/entry.js",
+    "style": "dist/style.css"
   },
   "permissions": {
     "network": [
       "https://civitai.red",
       "https://civitai.com"
+    ],
+    "http": true,
+    "storage": true,
+    "shell": [
+      "openExternal"
     ]
   },
   "engines": {
-    "kano": "^1.0.4",
-    "pluginSdk": "^1.2.0"
+    "kano": "^1.0.5",
+    "pluginSdk": "^1.3.0"
   },
   "keywords": [
     "kano-plugin",
