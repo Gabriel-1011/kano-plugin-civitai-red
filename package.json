@@ -1,6 +1,6 @@
 {
   "name": "kano-plugin-civitai-red",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Kano 启动器社区版 Civitai Red 模型市场与站内浏览器插件（支持 MOSS Image / Anima / Krea 2、NSFW 全量浏览、模型链接直达与作者主页）",
   "type": "module",
   "keywords": [

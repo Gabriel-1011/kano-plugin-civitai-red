@@ -1,9 +1,62 @@
-import { defineComponent, ref, reactive, computed, watch, h, onMounted } from "vue";
+import { defineComponent, ref, shallowRef, reactive, computed, h, nextTick, onMounted, onBeforeUnmount } from "vue";
 
-//#region kano-plugin-civitai-red v1.2.0
+//#region kano-plugin-civitai-red v1.3.0
 const SITE = "https://civitai.red";
 const API = `${SITE}/api/v1`;
 const ALLOWED_ORIGINS = new Set(["https://civitai.red", "https://civitai.com"]);
+
+const LIST_CACHE_MAX = 20;
+const LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const MODEL_CACHE_MAX = 24;
+const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
+const VERSION_CACHE_MAX = 32;
+const VERSION_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function createLruCache(maxEntries, ttlMs) {
+  const store = new Map();
+  return {
+    get(key) {
+      if (!store.has(key)) return undefined;
+      const entry = store.get(key);
+      if (Date.now() - entry.ts > ttlMs) {
+        store.delete(key);
+        return undefined;
+      }
+      store.delete(key);
+      store.set(key, entry);
+      return entry.value;
+    },
+    set(key, value) {
+      if (store.has(key)) store.delete(key);
+      store.set(key, { value, ts: Date.now() });
+      while (store.size > maxEntries) {
+        const oldestKey = store.keys().next().value;
+        store.delete(oldestKey);
+      }
+    },
+    delete(key) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    },
+  };
+}
+
+const sessionCaches = {
+  list: createLruCache(LIST_CACHE_MAX, LIST_CACHE_TTL_MS),
+  model: createLruCache(MODEL_CACHE_MAX, MODEL_CACHE_TTL_MS),
+  versionToModel: createLruCache(VERSION_CACHE_MAX, VERSION_CACHE_TTL_MS),
+};
+
+function clearSessionCaches() {
+  sessionCaches.list.clear();
+  sessionCaches.model.clear();
+  sessionCaches.versionToModel.clear();
+}
 
 const TYPE_MAP = {
   checkpoint: "Checkpoint",
@@ -514,343 +567,687 @@ function fallbackCopy(val, done) {
   } catch {}
 }
 
-function createBrowserComponent(api) {
+function withPreferredVersion(model, preferVersionId) {
+  if (!model || !preferVersionId) {
+    return model ? { ...model, versions: model.versions.slice() } : model;
+  }
+  const target = String(preferVersionId);
+  const versions = model.versions.slice();
+  const idx = versions.findIndex((v) => v.id === target);
+  if (idx > 0) {
+    const [picked] = versions.splice(idx, 1);
+    versions.unshift(picked);
+  }
+  return {
+    ...model,
+    baseModel: versions[0]?.baseModel || model.baseModel,
+    versions,
+  };
+}
+
+async function fetchModelCached(fetcher, modelId, preferVersionId, forceRefresh = false) {
+  const id = asId(modelId);
+  if (!forceRefresh) {
+    const cached = sessionCaches.model.get(id);
+    if (cached) return withPreferredVersion(cached, preferVersionId);
+  }
+  const data = await fetcher(`${API}/models/${id}`);
+  const canonical = mapModel(data);
+  sessionCaches.model.set(id, canonical);
+  return withPreferredVersion(canonical, preferVersionId);
+}
+
+async function fetchVersionModelIdCached(fetcher, versionId, forceRefresh = false) {
+  const vid = asId(versionId);
+  if (!forceRefresh) {
+    const cached = sessionCaches.versionToModel.get(vid);
+    if (cached) return cached;
+  }
+  const ver = asObj(await fetcher(`${API}/model-versions/${vid}`));
+  const mid = asId(ver.modelId);
+  sessionCaches.versionToModel.set(vid, mid);
+  return mid;
+}
+
+async function fetchListCached(fetcher, url, forceRefresh = false) {
+  if (!forceRefresh) {
+    const cached = sessionCaches.list.get(url);
+    if (cached) {
+      return {
+        items: cached.items.slice(),
+        nextCursor: cached.nextCursor,
+        total: cached.total,
+      };
+    }
+  }
+  const data = asObj(await fetcher(url));
+  if (!Array.isArray(data.items)) throw Error("Civitai 返回了无效的模型列表");
+  const meta = asObj(data.metadata);
+  const result = {
+    items: data.items.map((x) => mapModel(x)),
+    nextCursor: parseNextCursor(meta),
+    total: typeof meta.totalItems === "number" ? meta.totalItems : undefined,
+  };
+  sessionCaches.list.set(url, result);
+  return {
+    items: result.items.slice(),
+    nextCursor: result.nextCursor,
+    total: result.total,
+  };
+}
+
+function createBrowserSession(api) {
+  const omnibar = ref("");
+  const view = ref("explore"); // explore | model | author
+  const history = ref([]);
+  const historyIndex = ref(-1);
+
+  const loading = ref(false);
+  const loadingMore = ref(false);
+  const errorMsg = ref("");
+
+  // Explore / Search state
+  const exploreQuery = reactive({
+    search: "",
+    searchBy: "name",
+    type: "",
+    baseModel: "",
+    sort: "Most Downloaded",
+    period: "AllTime",
+  });
+  const exploreItems = shallowRef([]);
+  const exploreNext = ref(undefined);
+  const exploreTotal = ref(undefined);
+
+  // Author state
+  const authorName = ref("");
+  const authorAvatar = ref("");
+  const authorFilter = reactive({
+    type: "",
+    baseModel: "",
+    sort: "Newest",
+  });
+  const authorItems = shallowRef([]);
+  const authorNext = ref(undefined);
+  const authorTotal = ref(undefined);
+
+  // Model Detail state
+  const currentModel = shallowRef(null);
+  const activeVersionId = ref("");
+  const activeImageIdx = ref(0);
+  const showGenMeta = ref(false);
+
+  // Persisted state via api.storage (only small user preferences)
+  const savedAuthors = ref([]);
+  const recentModels = ref([]);
+  const saveDir = ref("");
+
+  let exploreLoadedKey = "";
+  let authorLoadedKey = "";
+  const scrollByView = { explore: 0, author: 0, model: 0 };
+  let lastModelTarget = null;
+  let initialized = false;
+  let disposed = false;
+  let navSeq = 0;
+  let scrollRestorer = null;
+
+  const activeVersion = computed(() => {
+    if (!currentModel.value) return null;
+    return (
+      currentModel.value.versions.find((v) => v.id === activeVersionId.value) ||
+      currentModel.value.versions[0] ||
+      null
+    );
+  });
+
+  const activeGallery = computed(() => activeVersion.value?.gallery || []);
+  const activeImage = computed(
+    () => activeGallery.value[activeImageIdx.value] || activeGallery.value[0] || null,
+  );
+
+  const isAuthorSaved = computed(() =>
+    savedAuthors.value.some((a) => a.username.toLowerCase() === authorName.value.toLowerCase()),
+  );
+
+  const canBack = computed(() => historyIndex.value > 0);
+  const canForward = computed(() => historyIndex.value < history.value.length - 1);
+
+  function exploreKey() {
+    return JSON.stringify([
+      exploreQuery.search,
+      exploreQuery.searchBy,
+      exploreQuery.type,
+      exploreQuery.baseModel,
+      exploreQuery.sort,
+      exploreQuery.period,
+    ]);
+  }
+
+  function authorKey() {
+    return JSON.stringify([
+      authorName.value.toLowerCase(),
+      authorFilter.type,
+      authorFilter.baseModel,
+      authorFilter.sort,
+    ]);
+  }
+
+  function setScrollRestorer(fn) {
+    scrollRestorer = fn;
+  }
+
+  function requestScrollRestore() {
+    scrollRestorer?.();
+  }
+
+  async function loadPersisted() {
+    try {
+      const [authors, recents, dir] = await Promise.all([
+        api.storage.get("savedAuthors"),
+        api.storage.get("recentModels"),
+        api.storage.get("saveDir"),
+      ]);
+      if (disposed) return;
+      if (Array.isArray(authors)) savedAuthors.value = authors;
+      if (Array.isArray(recents)) recentModels.value = recents;
+      if (typeof dir === "string") saveDir.value = dir;
+    } catch {}
+  }
+
+  async function persistRecent(model) {
+    if (disposed || !model) return;
+    try {
+      const entry = {
+        id: model.id,
+        name: model.name,
+        author: model.author,
+        versionId: activeVersionId.value || model.versions[0]?.id || "",
+      };
+      const list = [entry, ...recentModels.value.filter((x) => x.id !== model.id)].slice(0, 12);
+      recentModels.value = list;
+      await api.storage.set("recentModels", list);
+    } catch {}
+  }
+
+  async function toggleSaveAuthor(username, avatar) {
+    const u = asStr(username).trim();
+    if (!u || u === "未知作者") return;
+    const exists = savedAuthors.value.some((a) => a.username.toLowerCase() === u.toLowerCase());
+    const next = exists
+      ? savedAuthors.value.filter((a) => a.username.toLowerCase() !== u.toLowerCase())
+      : [{ username: u, avatar: avatar || "" }, ...savedAuthors.value].slice(0, 24);
+    savedAuthors.value = next;
+    try {
+      await api.storage.set("savedAuthors", next);
+      api.ui.toast?.success?.(exists ? `已取消收藏作者 ${u}` : `已收藏作者 ${u}`);
+    } catch {}
+  }
+
+  async function chooseSaveDir() {
+    try {
+      const picked = await api.ui.openDirectory({ title: "选择模型下载目录" });
+      if (picked && !disposed) {
+        saveDir.value = picked;
+        await api.storage.set("saveDir", picked);
+        api.ui.toast?.success?.("已更新默认下载目录");
+      }
+      return picked || "";
+    } catch (e) {
+      api.ui.toast?.error?.(`选择目录失败：${e?.message || e}`);
+      return "";
+    }
+  }
+
+  function pushHistory(entry) {
+    const sliced = history.value.slice(0, historyIndex.value + 1);
+    const last = sliced[sliced.length - 1];
+    if (last && JSON.stringify(last) === JSON.stringify(entry)) return;
+    sliced.push(entry);
+    history.value = sliced.slice(-40);
+    historyIndex.value = history.value.length - 1;
+  }
+
+  async function ensureInitialized() {
+    if (initialized || disposed) return;
+    initialized = true;
+    await loadPersisted();
+    if (disposed) return;
+    await navigateEntry({ kind: "explore", search: "", searchBy: "name" }, true);
+  }
+
+  async function navigateEntry(entry, recordHistory = true) {
+    if (disposed) return;
+    errorMsg.value = "";
+    if (recordHistory) pushHistory(entry);
+    if (entry.kind === "explore") {
+      view.value = "explore";
+      if (entry.search !== undefined) exploreQuery.search = entry.search;
+      if (entry.searchBy !== undefined) exploreQuery.searchBy = entry.searchBy;
+      if (entry.type !== undefined) exploreQuery.type = entry.type;
+      if (entry.baseModel !== undefined) exploreQuery.baseModel = entry.baseModel;
+      omnibar.value = exploreQuery.search;
+      const sameLoaded = exploreItems.value.length > 0 && exploreLoadedKey === exploreKey();
+      if (recordHistory && !sameLoaded) scrollByView.explore = 0;
+      await runExplore(false, false);
+      requestScrollRestore();
+    } else if (entry.kind === "model") {
+      view.value = "model";
+      const sameLoaded =
+        currentModel.value?.id === String(entry.modelId) &&
+        (!entry.versionId || activeVersionId.value === String(entry.versionId));
+      omnibar.value = `${SITE}/models/${entry.modelId}${entry.versionId ? `?modelVersionId=${entry.versionId}` : ""}`;
+      if (recordHistory && !sameLoaded) scrollByView.model = 0;
+      await loadModel(entry.modelId, entry.versionId, false);
+      requestScrollRestore();
+    } else if (entry.kind === "author") {
+      view.value = "author";
+      authorName.value = entry.username;
+      if (entry.avatar !== undefined) authorAvatar.value = entry.avatar || "";
+      else if (authorLoadedKey && JSON.parse(authorLoadedKey)[0] !== entry.username.toLowerCase()) {
+        authorAvatar.value = "";
+      }
+      omnibar.value = `${SITE}/user/${encodeURIComponent(entry.username)}`;
+      const sameLoaded = authorItems.value.length > 0 && authorLoadedKey === authorKey();
+      if (recordHistory && !sameLoaded) scrollByView.author = 0;
+      await runAuthor(false, false);
+      requestScrollRestore();
+    }
+  }
+
+  async function goBack() {
+    if (!canBack.value) return;
+    historyIndex.value--;
+    await navigateEntry(history.value[historyIndex.value], false);
+  }
+
+  async function goForward() {
+    if (!canForward.value) return;
+    historyIndex.value++;
+    await navigateEntry(history.value[historyIndex.value], false);
+  }
+
+  async function submitOmnibar(rawInput) {
+    if (disposed) return;
+    const input = rawInput !== undefined ? asStr(rawInput) : omnibar.value;
+    const parsed = parseCivitaiInput(input);
+    if (parsed.kind === "model") {
+      await navigateEntry({ kind: "model", modelId: parsed.modelId, versionId: parsed.versionId });
+    } else if (parsed.kind === "version") {
+      const seq = ++navSeq;
+      loading.value = true;
+      errorMsg.value = "";
+      try {
+        const mid = await fetchVersionModelIdCached((u) => api.http.getJson(u), parsed.versionId, false);
+        if (disposed || seq !== navSeq) return;
+        await navigateEntry({ kind: "model", modelId: mid, versionId: parsed.versionId });
+      } catch (e) {
+        if (disposed || seq !== navSeq) return;
+        errorMsg.value = `无法解析版本链接：${e?.message || e}`;
+        loading.value = false;
+      }
+    } else if (parsed.kind === "author") {
+      await navigateEntry({ kind: "author", username: parsed.username });
+    } else {
+      exploreQuery.search = parsed.text;
+      exploreQuery.searchBy = "name";
+      await navigateEntry({ kind: "explore", search: parsed.text, searchBy: "name" });
+    }
+  }
+
+  async function runExplore(more = false, forceRefresh = false) {
+    if (disposed) return;
+    const key = exploreKey();
+    if (!more && !forceRefresh && exploreItems.value.length > 0 && exploreLoadedKey === key && !errorMsg.value) {
+      return;
+    }
+    if (more && !exploreNext.value) return;
+    const seq = ++navSeq;
+    if (more) loadingMore.value = true;
+    else loading.value = true;
+    errorMsg.value = "";
+    try {
+      const url = buildSearchUrl({
+        search: exploreQuery.search,
+        searchBy: exploreQuery.searchBy,
+        types: exploreQuery.type ? [exploreQuery.type] : [],
+        baseModels: exploreQuery.baseModel ? [exploreQuery.baseModel] : [],
+        sort: exploreQuery.sort,
+        period: exploreQuery.period,
+        limit: 24,
+        cursor: more ? exploreNext.value : undefined,
+      });
+      const result = await fetchListCached((u) => api.http.getJson(u), url, forceRefresh);
+      if (disposed || seq !== navSeq) return;
+      exploreItems.value = more ? [...exploreItems.value, ...result.items] : result.items;
+      exploreNext.value = result.nextCursor;
+      exploreTotal.value = result.total;
+      exploreLoadedKey = key;
+    } catch (e) {
+      if (disposed || seq !== navSeq) return;
+      errorMsg.value = `加载模型列表失败：${e?.message || e}`;
+    } finally {
+      if (!disposed && seq === navSeq) {
+        loading.value = false;
+        loadingMore.value = false;
+      }
+    }
+  }
+
+  async function runAuthor(more = false, forceRefresh = false) {
+    if (disposed || !authorName.value) return;
+    const key = authorKey();
+    if (!more && !forceRefresh && authorItems.value.length > 0 && authorLoadedKey === key && !errorMsg.value) {
+      return;
+    }
+    if (more && !authorNext.value) return;
+    const seq = ++navSeq;
+    if (more) loadingMore.value = true;
+    else loading.value = true;
+    errorMsg.value = "";
+    try {
+      const url = buildSearchUrl(
+        {
+          types: authorFilter.type ? [authorFilter.type] : [],
+          baseModels: authorFilter.baseModel ? [authorFilter.baseModel] : [],
+          sort: authorFilter.sort,
+          period: "AllTime",
+          limit: 24,
+          cursor: more ? authorNext.value : undefined,
+        },
+        { username: authorName.value },
+      );
+      const result = await fetchListCached((u) => api.http.getJson(u), url, forceRefresh);
+      if (disposed || seq !== navSeq) return;
+      if (!authorAvatar.value && result.items[0]?.authorImage) {
+        authorAvatar.value = result.items[0].authorImage;
+      }
+      authorItems.value = more ? [...authorItems.value, ...result.items] : result.items;
+      authorNext.value = result.nextCursor;
+      authorTotal.value = result.total;
+      authorLoadedKey = key;
+    } catch (e) {
+      if (disposed || seq !== navSeq) return;
+      errorMsg.value = `加载作者作品失败：${e?.message || e}`;
+    } finally {
+      if (!disposed && seq === navSeq) {
+        loading.value = false;
+        loadingMore.value = false;
+      }
+    }
+  }
+
+  function applyModel(model, preferVersionId) {
+    currentModel.value = model;
+    const nextVid =
+      preferVersionId && model.versions.some((v) => v.id === String(preferVersionId))
+        ? String(preferVersionId)
+        : model.versions[0]?.id || "";
+    activeVersionId.value = nextVid;
+    activeImageIdx.value = 0;
+    showGenMeta.value = false;
+    lastModelTarget = { modelId: model.id, versionId: nextVid };
+    persistRecent(model);
+  }
+
+  async function loadModel(modelId, preferVersionId, forceRefresh = false) {
+    if (disposed) return;
+    const id = asId(modelId);
+    lastModelTarget = { modelId: id, versionId: preferVersionId ? String(preferVersionId) : "" };
+
+    if (!forceRefresh && currentModel.value?.id === id && !errorMsg.value) {
+      if (preferVersionId && currentModel.value.versions.some((v) => v.id === String(preferVersionId))) {
+        const nextVid = String(preferVersionId);
+        if (activeVersionId.value !== nextVid) {
+          activeVersionId.value = nextVid;
+          activeImageIdx.value = 0;
+          showGenMeta.value = false;
+          persistRecent(currentModel.value);
+        }
+      }
+      return;
+    }
+
+    if (!forceRefresh) {
+      const cached = sessionCaches.model.get(id);
+      if (cached) {
+        applyModel(withPreferredVersion(cached, preferVersionId), preferVersionId);
+        loading.value = false;
+        errorMsg.value = "";
+        return;
+      }
+    }
+
+    const seq = ++navSeq;
+    loading.value = true;
+    errorMsg.value = "";
+    if (!forceRefresh || currentModel.value?.id !== id) {
+      currentModel.value = null;
+      activeImageIdx.value = 0;
+      showGenMeta.value = false;
+    }
+    try {
+      const model = await fetchModelCached((u) => api.http.getJson(u), id, preferVersionId, forceRefresh);
+      if (disposed || seq !== navSeq) return;
+      applyModel(model, preferVersionId);
+    } catch (e) {
+      if (disposed || seq !== navSeq) return;
+      errorMsg.value = `加载模型详情失败：${e?.message || e}`;
+    } finally {
+      if (!disposed && seq === navSeq) {
+        loading.value = false;
+      }
+    }
+  }
+
+  async function refreshCurrent() {
+    if (disposed) return;
+    if (view.value === "explore") {
+      await runExplore(false, true);
+    } else if (view.value === "author") {
+      await runAuthor(false, true);
+    } else if (view.value === "model") {
+      const targetId = currentModel.value?.id || lastModelTarget?.modelId;
+      const targetVerId = activeVersionId.value || lastModelTarget?.versionId;
+      if (targetId) await loadModel(targetId, targetVerId, true);
+    }
+    requestScrollRestore();
+  }
+
+  async function directDownload(file) {
+    const ver = activeVersion.value;
+    if (!ver) return;
+    let dir = saveDir.value;
+    if (!dir) {
+      dir = await chooseSaveDir();
+      if (!dir) return;
+    }
+    try {
+      await api.downloads.enqueue({
+        url: `${SITE}/api/download/models/${ver.id}?fileId=${file.id}`,
+        filename: file.name,
+        directory: dir,
+        platformSource: "Civitai Red",
+      });
+      api.ui.toast?.success?.(`已加入下载队列：${file.name}`);
+    } catch (e) {
+      api.ui.toast?.error?.(`加入下载失败：${e?.message || e}`);
+    }
+  }
+
+  function openInMarket(queryText) {
+    if (typeof api.models?.openMarket === "function") {
+      api.models.openMarket(queryText);
+    } else {
+      api.ui.toast?.warning?.("当前环境不支持直接打开模型市场");
+    }
+  }
+
+  function openExternal(url) {
+    const safe = safeHttpsUrl(url);
+    if (!safe) return;
+    api.shell.openExternal(safe).catch((e) => {
+      api.ui.toast?.error?.(`打开链接失败：${e?.message || e}`);
+    });
+  }
+
+  function onRichTextClick(ev) {
+    const a = ev.target?.closest?.("a");
+    if (!a || !a.href) return;
+    ev.preventDefault();
+    const parsed = parseCivitaiInput(a.href);
+    if (parsed.kind === "model") {
+      navigateEntry({ kind: "model", modelId: parsed.modelId, versionId: parsed.versionId });
+    } else if (parsed.kind === "version") {
+      submitOmnibar(a.href);
+    } else if (parsed.kind === "author") {
+      navigateEntry({ kind: "author", username: parsed.username });
+    } else {
+      openExternal(a.href);
+    }
+  }
+
+  function selectVersion(vid) {
+    activeVersionId.value = vid;
+    activeImageIdx.value = 0;
+    showGenMeta.value = false;
+    if (currentModel.value) {
+      lastModelTarget = { modelId: currentModel.value.id, versionId: vid };
+      omnibar.value = `${SITE}/models/${currentModel.value.id}?modelVersionId=${vid}`;
+      persistRecent(currentModel.value);
+    }
+  }
+
+  function dispose() {
+    disposed = true;
+    navSeq++;
+    scrollRestorer = null;
+    exploreItems.value = [];
+    authorItems.value = [];
+    currentModel.value = null;
+    history.value = [];
+    historyIndex.value = -1;
+    exploreLoadedKey = "";
+    authorLoadedKey = "";
+    lastModelTarget = null;
+    initialized = false;
+    scrollByView.explore = 0;
+    scrollByView.author = 0;
+    scrollByView.model = 0;
+    clearSessionCaches();
+  }
+
+  return {
+    omnibar,
+    view,
+    loading,
+    loadingMore,
+    errorMsg,
+    exploreQuery,
+    exploreItems,
+    exploreNext,
+    exploreTotal,
+    authorName,
+    authorAvatar,
+    authorFilter,
+    authorItems,
+    authorNext,
+    authorTotal,
+    currentModel,
+    activeVersionId,
+    activeImageIdx,
+    showGenMeta,
+    savedAuthors,
+    recentModels,
+    saveDir,
+    scrollByView,
+    activeVersion,
+    activeGallery,
+    activeImage,
+    isAuthorSaved,
+    canBack,
+    canForward,
+    setScrollRestorer,
+    ensureInitialized,
+    navigateEntry,
+    goBack,
+    goForward,
+    submitOmnibar,
+    runExplore,
+    runAuthor,
+    loadModel,
+    refreshCurrent,
+    toggleSaveAuthor,
+    chooseSaveDir,
+    directDownload,
+    openInMarket,
+    openExternal,
+    onRichTextClick,
+    selectVersion,
+    dispose,
+  };
+}
+
+function createBrowserComponent(api, session) {
   return defineComponent({
     name: "CivitaiRedBrowser",
     setup() {
-      const omnibar = ref("");
-      const view = ref("explore"); // explore | model | author
-      const history = ref([]);
-      const historyIndex = ref(-1);
+      const bodyRef = ref(null);
+      const {
+        omnibar,
+        view,
+        loading,
+        loadingMore,
+        errorMsg,
+        exploreQuery,
+        exploreItems,
+        exploreNext,
+        authorName,
+        authorAvatar,
+        authorFilter,
+        authorItems,
+        authorNext,
+        authorTotal,
+        currentModel,
+        activeImageIdx,
+        showGenMeta,
+        savedAuthors,
+        recentModels,
+        saveDir,
+        scrollByView,
+        activeVersion,
+        activeGallery,
+        activeImage,
+        isAuthorSaved,
+        canBack,
+        canForward,
+        navigateEntry,
+        goBack,
+        goForward,
+        submitOmnibar,
+        runExplore,
+        runAuthor,
+        refreshCurrent,
+        toggleSaveAuthor,
+        chooseSaveDir,
+        directDownload,
+        openInMarket,
+        openExternal,
+        onRichTextClick,
+        selectVersion,
+      } = session;
 
-      const loading = ref(false);
-      const loadingMore = ref(false);
-      const errorMsg = ref("");
-
-      // Explore / Search state
-      const exploreQuery = reactive({
-        search: "",
-        searchBy: "name",
-        type: "",
-        baseModel: "",
-        sort: "Most Downloaded",
-        period: "AllTime",
-      });
-      const exploreItems = ref([]);
-      const exploreNext = ref(undefined);
-      const exploreTotal = ref(undefined);
-
-      // Author state
-      const authorName = ref("");
-      const authorAvatar = ref("");
-      const authorFilter = reactive({
-        type: "",
-        baseModel: "",
-        sort: "Newest",
-      });
-      const authorItems = ref([]);
-      const authorNext = ref(undefined);
-      const authorTotal = ref(undefined);
-
-      // Model Detail state
-      const currentModel = ref(null);
-      const activeVersionId = ref("");
-      const activeImageIdx = ref(0);
-      const showGenMeta = ref(false);
-
-      // Persisted state via api.storage
-      const savedAuthors = ref([]);
-      const recentModels = ref([]);
-      const saveDir = ref("");
-
-      const activeVersion = computed(() => {
-        if (!currentModel.value) return null;
-        return (
-          currentModel.value.versions.find((v) => v.id === activeVersionId.value) ||
-          currentModel.value.versions[0] ||
-          null
-        );
-      });
-
-      const activeGallery = computed(() => activeVersion.value?.gallery || []);
-      const activeImage = computed(
-        () => activeGallery.value[activeImageIdx.value] || activeGallery.value[0] || null,
-      );
-
-      const isAuthorSaved = computed(() =>
-        savedAuthors.value.some((a) => a.username.toLowerCase() === authorName.value.toLowerCase()),
-      );
-
-      const canBack = computed(() => historyIndex.value > 0);
-      const canForward = computed(() => historyIndex.value < history.value.length - 1);
-
-      async function loadPersisted() {
-        try {
-          const [authors, recents, dir] = await Promise.all([
-            api.storage.get("savedAuthors"),
-            api.storage.get("recentModels"),
-            api.storage.get("saveDir"),
-          ]);
-          if (Array.isArray(authors)) savedAuthors.value = authors;
-          if (Array.isArray(recents)) recentModels.value = recents;
-          if (typeof dir === "string") saveDir.value = dir;
-        } catch {}
-      }
-
-      async function persistRecent(model) {
-        try {
-          const entry = {
-            id: model.id,
-            name: model.name,
-            author: model.author,
-            versionId: activeVersionId.value || model.versions[0]?.id || "",
-          };
-          const list = [entry, ...recentModels.value.filter((x) => x.id !== model.id)].slice(0, 12);
-          recentModels.value = list;
-          await api.storage.set("recentModels", list);
-        } catch {}
-      }
-
-      async function toggleSaveAuthor(username, avatar) {
-        const u = asStr(username).trim();
-        if (!u || u === "未知作者") return;
-        const exists = savedAuthors.value.some((a) => a.username.toLowerCase() === u.toLowerCase());
-        const next = exists
-          ? savedAuthors.value.filter((a) => a.username.toLowerCase() !== u.toLowerCase())
-          : [{ username: u, avatar: avatar || "" }, ...savedAuthors.value].slice(0, 24);
-        savedAuthors.value = next;
-        try {
-          await api.storage.set("savedAuthors", next);
-          api.ui.toast?.success?.(exists ? `已取消收藏作者 ${u}` : `已收藏作者 ${u}`);
-        } catch {}
-      }
-
-      async function chooseSaveDir() {
-        try {
-          const picked = await api.ui.openDirectory({ title: "选择模型下载目录" });
-          if (picked) {
-            saveDir.value = picked;
-            await api.storage.set("saveDir", picked);
-            api.ui.toast?.success?.("已更新默认下载目录");
-          }
-          return picked || "";
-        } catch (e) {
-          api.ui.toast?.error?.(`选择目录失败：${e?.message || e}`);
-          return "";
-        }
-      }
-
-      function pushHistory(entry) {
-        const sliced = history.value.slice(0, historyIndex.value + 1);
-        const last = sliced[sliced.length - 1];
-        if (last && JSON.stringify(last) === JSON.stringify(entry)) return;
-        sliced.push(entry);
-        history.value = sliced.slice(-40);
-        historyIndex.value = history.value.length - 1;
-      }
-
-      async function navigateEntry(entry, recordHistory = true) {
-        errorMsg.value = "";
-        if (recordHistory) pushHistory(entry);
-        if (entry.kind === "explore") {
-          view.value = "explore";
-          if (entry.search !== undefined) exploreQuery.search = entry.search;
-          if (entry.searchBy !== undefined) exploreQuery.searchBy = entry.searchBy;
-          if (entry.type !== undefined) exploreQuery.type = entry.type;
-          if (entry.baseModel !== undefined) exploreQuery.baseModel = entry.baseModel;
-          omnibar.value = exploreQuery.search;
-          await runExplore(false);
-        } else if (entry.kind === "model") {
-          view.value = "model";
-          omnibar.value = `${SITE}/models/${entry.modelId}${entry.versionId ? `?modelVersionId=${entry.versionId}` : ""}`;
-          await loadModel(entry.modelId, entry.versionId);
-        } else if (entry.kind === "author") {
-          view.value = "author";
-          authorName.value = entry.username;
-          authorAvatar.value = entry.avatar || "";
-          omnibar.value = `${SITE}/user/${encodeURIComponent(entry.username)}`;
-          await runAuthor(false);
-        }
-      }
-
-      async function goBack() {
-        if (!canBack.value) return;
-        historyIndex.value--;
-        await navigateEntry(history.value[historyIndex.value], false);
-      }
-
-      async function goForward() {
-        if (!canForward.value) return;
-        historyIndex.value++;
-        await navigateEntry(history.value[historyIndex.value], false);
-      }
-
-      async function submitOmnibar(rawInput) {
-        const input = rawInput !== undefined ? asStr(rawInput) : omnibar.value;
-        const parsed = parseCivitaiInput(input);
-        if (parsed.kind === "model") {
-          await navigateEntry({ kind: "model", modelId: parsed.modelId, versionId: parsed.versionId });
-        } else if (parsed.kind === "version") {
-          loading.value = true;
-          errorMsg.value = "";
-          try {
-            const ver = asObj(await api.http.getJson(`${API}/model-versions/${parsed.versionId}`));
-            const mid = asId(ver.modelId);
-            await navigateEntry({ kind: "model", modelId: mid, versionId: parsed.versionId });
-          } catch (e) {
-            errorMsg.value = `无法解析版本链接：${e?.message || e}`;
-            loading.value = false;
-          }
-        } else if (parsed.kind === "author") {
-          await navigateEntry({ kind: "author", username: parsed.username });
-        } else {
-          exploreQuery.search = parsed.text;
-          exploreQuery.searchBy = "name";
-          await navigateEntry({ kind: "explore", search: parsed.text, searchBy: "name" });
-        }
-      }
-
-      async function runExplore(more = false) {
-        if (more && !exploreNext.value) return;
-        if (more) loadingMore.value = true;
-        else loading.value = true;
-        errorMsg.value = "";
-        try {
-          const url = buildSearchUrl({
-            search: exploreQuery.search,
-            searchBy: exploreQuery.searchBy,
-            types: exploreQuery.type ? [exploreQuery.type] : [],
-            baseModels: exploreQuery.baseModel ? [exploreQuery.baseModel] : [],
-            sort: exploreQuery.sort,
-            period: exploreQuery.period,
-            limit: 24,
-            cursor: more ? exploreNext.value : undefined,
-          });
-          const data = asObj(await api.http.getJson(url));
-          const items = asArr(data.items).map((x) => mapModel(x));
-          const meta = asObj(data.metadata);
-          exploreItems.value = more ? [...exploreItems.value, ...items] : items;
-          exploreNext.value = parseNextCursor(meta);
-          exploreTotal.value = typeof meta.totalItems === "number" ? meta.totalItems : undefined;
-        } catch (e) {
-          errorMsg.value = `加载模型列表失败：${e?.message || e}`;
-        } finally {
-          loading.value = false;
-          loadingMore.value = false;
-        }
-      }
-
-      async function runAuthor(more = false) {
-        if (!authorName.value) return;
-        if (more && !authorNext.value) return;
-        if (more) loadingMore.value = true;
-        else loading.value = true;
-        errorMsg.value = "";
-        try {
-          const url = buildSearchUrl(
-            {
-              types: authorFilter.type ? [authorFilter.type] : [],
-              baseModels: authorFilter.baseModel ? [authorFilter.baseModel] : [],
-              sort: authorFilter.sort,
-              period: "AllTime",
-              limit: 24,
-              cursor: more ? authorNext.value : undefined,
-            },
-            { username: authorName.value },
-          );
-          const data = asObj(await api.http.getJson(url));
-          const items = asArr(data.items).map((x) => mapModel(x));
-          const meta = asObj(data.metadata);
-          if (!authorAvatar.value && items[0]?.authorImage) {
-            authorAvatar.value = items[0].authorImage;
-          }
-          authorItems.value = more ? [...authorItems.value, ...items] : items;
-          authorNext.value = parseNextCursor(meta);
-          authorTotal.value = typeof meta.totalItems === "number" ? meta.totalItems : undefined;
-        } catch (e) {
-          errorMsg.value = `加载作者作品失败：${e?.message || e}`;
-        } finally {
-          loading.value = false;
-          loadingMore.value = false;
-        }
-      }
-
-      async function loadModel(modelId, preferVersionId) {
-        loading.value = true;
-        errorMsg.value = "";
-        currentModel.value = null;
-        activeImageIdx.value = 0;
-        showGenMeta.value = false;
-        try {
-          const data = await api.http.getJson(`${API}/models/${asId(modelId)}`);
-          const model = mapModel(data, preferVersionId);
-          currentModel.value = model;
-          activeVersionId.value = model.versions[0]?.id || "";
-          await persistRecent(model);
-        } catch (e) {
-          errorMsg.value = `加载模型详情失败：${e?.message || e}`;
-        } finally {
-          loading.value = false;
-        }
-      }
-
-      async function directDownload(file) {
-        const ver = activeVersion.value;
-        if (!ver) return;
-        let dir = saveDir.value;
-        if (!dir) {
-          dir = await chooseSaveDir();
-          if (!dir) return;
-        }
-        try {
-          await api.downloads.enqueue({
-            url: `${SITE}/api/download/models/${ver.id}?fileId=${file.id}`,
-            filename: file.name,
-            directory: dir,
-            platformSource: "Civitai Red",
-          });
-          api.ui.toast?.success?.(`已加入下载队列：${file.name}`);
-        } catch (e) {
-          api.ui.toast?.error?.(`加入下载失败：${e?.message || e}`);
-        }
-      }
-
-      function openInMarket(queryText) {
-        if (typeof api.models?.openMarket === "function") {
-          api.models.openMarket(queryText);
-        } else {
-          api.ui.toast?.warning?.("当前环境不支持直接打开模型市场");
-        }
-      }
-
-      function openExternal(url) {
-        const safe = safeHttpsUrl(url);
-        if (!safe) return;
-        api.shell.openExternal(safe).catch((e) => {
-          api.ui.toast?.error?.(`打开链接失败：${e?.message || e}`);
+      function restoreScroll() {
+        nextTick(() => {
+          const el = bodyRef.value;
+          if (!el) return;
+          el.scrollTop = scrollByView[view.value] || 0;
         });
       }
 
-      function onRichTextClick(ev) {
-        const a = ev.target?.closest?.("a");
-        if (!a || !a.href) return;
-        ev.preventDefault();
-        const parsed = parseCivitaiInput(a.href);
-        if (parsed.kind === "model") {
-          navigateEntry({ kind: "model", modelId: parsed.modelId, versionId: parsed.versionId });
-        } else if (parsed.kind === "version") {
-          submitOmnibar(a.href);
-        } else if (parsed.kind === "author") {
-          navigateEntry({ kind: "author", username: parsed.username });
-        } else {
-          openExternal(a.href);
-        }
-      }
-
-      function selectVersion(vid) {
-        activeVersionId.value = vid;
-        activeImageIdx.value = 0;
-        showGenMeta.value = false;
+      function onBodyScroll(ev) {
+        const el = ev?.target || bodyRef.value;
+        if (!el) return;
+        scrollByView[view.value] = el.scrollTop || 0;
       }
 
       function renderCard(item) {
@@ -921,12 +1318,16 @@ function createBrowserComponent(api) {
       }
 
       onMounted(async () => {
-        await loadPersisted();
-        await navigateEntry({ kind: "explore", search: "", searchBy: "name" }, true);
+        session.setScrollRestorer(restoreScroll);
+        await session.ensureInitialized();
+        restoreScroll();
       });
 
-      watch(activeVersionId, () => {
-        if (currentModel.value) persistRecent(currentModel.value);
+      onBeforeUnmount(() => {
+        if (bodyRef.value) {
+          scrollByView[view.value] = bodyRef.value.scrollTop || 0;
+        }
+        session.setScrollRestorer(null);
       });
 
       return () => {
@@ -963,6 +1364,16 @@ function createBrowserComponent(api) {
                 onClick: goForward,
               },
               "→",
+            ),
+            h(
+              "button",
+              {
+                class: "cr-btn cr-btn-icon",
+                disabled: loading.value,
+                title: "刷新当前页（跳过本次会话内存缓存）",
+                onClick: () => refreshCurrent(),
+              },
+              "↻",
             ),
             h(
               "button",
@@ -1600,7 +2011,7 @@ function createBrowserComponent(api) {
         return h("div", { class: "cr-root" }, [
           topbar,
           shelf,
-          h("main", { class: "cr-body" }, [
+          h("main", { class: "cr-body", ref: bodyRef, onScroll: onBodyScroll }, [
             errorMsg.value ? h("div", { class: "cr-error" }, errorMsg.value) : null,
             bodyContent,
           ]),
@@ -1632,31 +2043,23 @@ const civitaiPlugin = {
         const parsed = parseCivitaiInput(params.search);
         if (parsed.kind === "model") {
           if (params.cursor) return { items: [], total: 1 };
-          const data = await ctx.http.getJson(`${API}/models/${parsed.modelId}`);
-          return { items: [mapModel(data, parsed.versionId)], total: 1 };
+          const model = await fetchModelCached((u) => ctx.http.getJson(u), parsed.modelId, parsed.versionId, false);
+          return { items: [model], total: 1 };
         }
         if (parsed.kind === "version") {
           if (params.cursor) return { items: [], total: 1 };
-          const ver = asObj(await ctx.http.getJson(`${API}/model-versions/${parsed.versionId}`));
-          const mid = asId(ver.modelId);
-          const data = await ctx.http.getJson(`${API}/models/${mid}`);
-          return { items: [mapModel(data, parsed.versionId)], total: 1 };
+          const mid = await fetchVersionModelIdCached((u) => ctx.http.getJson(u), parsed.versionId, false);
+          const model = await fetchModelCached((u) => ctx.http.getJson(u), mid, parsed.versionId, false);
+          return { items: [model], total: 1 };
         }
         const url =
           parsed.kind === "author"
             ? buildSearchUrl(params, { username: parsed.username })
             : buildSearchUrl(params);
-        const data = asObj(await ctx.http.getJson(url));
-        if (!Array.isArray(data.items)) throw Error("Civitai 返回了无效的模型列表");
-        const meta = asObj(data.metadata);
-        return {
-          items: data.items.map((x) => mapModel(x)),
-          nextCursor: parseNextCursor(meta),
-          total: typeof meta.totalItems === "number" ? meta.totalItems : undefined,
-        };
+        return fetchListCached((u) => ctx.http.getJson(u), url, false);
       },
       async getDetail(id, ctx) {
-        return mapModel(await ctx.http.getJson(`${API}/models/${asId(id)}`));
+        return fetchModelCached((u) => ctx.http.getJson(u), id, undefined, false);
       },
       async resolveDownload(req, ctx) {
         const ver = asObj(await ctx.http.getJson(`${API}/model-versions/${asId(req.versionId)}`));
@@ -1680,7 +2083,11 @@ const civitaiPlugin = {
     },
   ],
   activate(api) {
-    const BrowserComp = createBrowserComponent(api);
+    const session = createBrowserSession(api);
+    const BrowserComp = createBrowserComponent(api, session);
+    if (typeof api.onDispose === "function") {
+      api.onDispose(() => session.dispose());
+    }
     if (typeof api.contribute?.page === "function") {
       api.contribute.page({
         id: "browser",
